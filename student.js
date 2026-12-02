@@ -127,6 +127,9 @@ html[data-theme="dark"] .dot.full { border-color: #C45858; }
 html[data-theme="dark"] .dot.today { background: var(--d-surface); border-color: #E4EEE8; }
 
 html[data-theme="dark"] .s-slot.passed { border-color: #2B3A33; }
+html[data-theme="dark"] .s-slot { --slot-free:#12362A; --slot-booked:#B23A3E; --slot-done:#56655D; }
+html[data-theme="dark"] .s-slot.partial { border-color: #F26B6B; color: #FFE3E3; }
+html[data-theme="dark"] .s-slot .s-slot-free { background: #0E2A20; border-color: #3FAE7B; color: #9CE2B7; }
 html[data-theme="dark"] .s-booked li { background: #2A1A1C; border-color: #5E3032; }
 html[data-theme="dark"] .s-who small + small { color: #D9A0A0; }
 html[data-theme="dark"] .s-slot.reserved.done { background: #1A2B23; border-color: #2F4A3D; color: #9CC4AE; }
@@ -746,10 +749,45 @@ function bookingAt(room, date, hour) {
     );
 }
 
-function reservedHours(room, date) {
-    let n = 0;
-    for (let h = OPEN_HOUR; h < CLOSE_HOUR; h++) if (hourBooked(room, date, h)) n++;
-    return n;
+function toMin(t) {
+    const s = String(t || "");
+    return Number(s.slice(0, 2)) * 60 + Number(s.slice(3, 5));
+}
+
+function fmtMin(m) {
+    return clockText(`${pad2(Math.floor(m / 60))}:${pad2(m % 60)}`);
+}
+
+/* Reserved pieces of [from, to) in minutes: clipped, merged, sorted */
+function reservedPieces(room, date, from, to) {
+    const list = bookings
+        .filter(b => b.RoomID === room && b.Date === date)
+        .map(b => ({s: Math.max(from, toMin(b.Start)), e: Math.min(to, toMin(b.End)), done: bookingDone(b)}))
+        .filter(p => p.s < p.e)
+        .sort((a, b) => a.s - b.s);
+
+    const merged = [];
+    list.forEach(p => {
+        const last = merged[merged.length - 1];
+        if (last && p.s <= last.e) { last.e = Math.max(last.e, p.e); last.done = last.done && p.done; }
+        else merged.push({...p});
+    });
+    return merged;
+}
+
+/* Free pieces of [from, to) = what is left after the reserved pieces */
+function freePieces(pieces, from, to) {
+    const free = [];
+    let cursor = from;
+    pieces.forEach(p => { if (p.s > cursor) free.push([cursor, p.s]); cursor = Math.max(cursor, p.e); });
+    if (cursor < to) free.push([cursor, to]);
+    return free;
+}
+
+/* Reserved MINUTES in the whole opening time (exact, not rounded to hours) */
+function reservedMinutes(room, date) {
+    return reservedPieces(room, date, OPEN_HOUR * 60, CLOSE_HOUR * 60)
+        .reduce((sum, p) => sum + (p.e - p.s), 0);
 }
 
 /* Hours that have already gone by today */
@@ -835,15 +873,16 @@ function renderMonth() {
 
     for (let d = 1; d <= days; d++) {
         const date = `${y}-${pad2(m + 1)}-${pad2(d)}`;
-        const used = roomId ? reservedHours(roomId, date) : 0;
+        const used = roomId ? reservedMinutes(roomId, date) : 0;
+        const totalMin = TOTAL_HOURS * 60;
         const past = date < today;
 
         const ready = !!monthCache[monthKey(viewMonth)];
-        const state = !ready ? "loading" : past ? "past" : used === 0 ? "free" : used >= TOTAL_HOURS ? "full" : "part";
+        const state = !ready ? "loading" : past ? "past" : used === 0 ? "free" : used >= totalMin ? "full" : "part";
         const label = !ready ? "loading" : past ? "passed"
             : used === 0 ? "free all day"
-            : used >= TOTAL_HOURS ? "fully reserved"
-            : `${TOTAL_HOURS - used} of ${TOTAL_HOURS} hours free`;
+            : used >= totalMin ? "fully reserved"
+            : `${Math.floor((totalMin - used) / 60)}h ${(totalMin - used) % 60}m free`;
 
         cells.push(`
             <button type="button" role="gridcell"
@@ -852,7 +891,7 @@ function renderMonth() {
                 aria-label="${esc(longDate(date))}, ${label}"
                 aria-pressed="${date === selectedDate}">
                 <span>${d}</span>
-                <span class="s-fill"><b style="width:${Math.round(used / TOTAL_HOURS * 100)}%"></b></span>
+                <span class="s-fill"><b style="width:${Math.round(used / totalMin * 100)}%"></b></span>
             </button>`);
     }
 
@@ -874,25 +913,65 @@ function renderDay() {
     $("dayTitle").textContent = longDate(selectedDate);
 
     const slots = [];
-    let freeCount = 0;
-    const freeHours = [];
+    const freeSegs = [];                       // [startMin, endMin] still free (and not passed)
+    const today = localToday();
+    const now = new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes();
 
     for (let h = OPEN_HOUR; h < CLOSE_HOUR; h++) {
-        const booked = hourBooked(roomId, selectedDate, h);
-        const passed = !booked && hourPassed(selectedDate, h);
-        const done = booked && hourPassed(selectedDate, h);
+        const hs = h * 60, he = hs + 60;
+        const pieces = reservedPieces(roomId, selectedDate, hs, he);
+        const free = freePieces(pieces, hs, he);
 
-        if (!booked && !passed) { freeCount++; freeHours.push(h); }
+        const occupied = pieces.length > 0;
+        const full = occupied && free.length === 0;
+        const partial = occupied && !full;
+        const completed = full && pieces.every(p => p.done);
+        const passed = !occupied && hourPassed(selectedDate, h);
 
-        const bk = booked ? (bookingAt(roomId, selectedDate, h) || {}) : {};
+        // free time that can still be used (nothing before "now" today)
+        free.forEach(f => {
+            let s = f[0];
+            if (selectedDate < today) return;
+            if (selectedDate === today) s = Math.max(s, nowMin);
+            if (s < f[1]) freeSegs.push([s, f[1]]);
+        });
+
+        // colour only the reserved part of the hour (left = :00, right = :60)
+        let style = "";
+        if (partial) {
+            const stops = [];
+            let pos = 0;
+            pieces.forEach(p => {
+                const from = +((p.s - hs) / 60 * 100).toFixed(2);
+                const to = +((p.e - hs) / 60 * 100).toFixed(2);
+                const col = p.done ? "var(--slot-done)" : "var(--slot-booked)";
+                if (from > pos) stops.push(`var(--slot-free) ${pos}%, var(--slot-free) ${from}%`);
+                stops.push(`${col} ${from}%, ${col} ${to}%`);
+                pos = to;
+            });
+            if (pos < 100) stops.push(`var(--slot-free) ${pos}%, var(--slot-free) 100%`);
+            style = ` style="background:linear-gradient(90deg, ${stops.join(", ")})"`;
+        }
+
+        // instructor / subject of the booking(s) touching this hour
+        const touching = bookings.filter(b =>
+            b.RoomID === roomId && b.Date === selectedDate && toMin(b.Start) < he && toMin(b.End) > hs);
+        const bk = touching[0] || {};
         const who = bk.Instructor;
         const subj = bk.Subject;
 
+        const state = completed ? "✓ Completed" : full ? "Reserved" : partial ? "Partly reserved" : passed ? "Passed" : "Free";
+        const freeText = partial
+            ? `<small class="s-slot-free">Free: ${free.map(f => fmtMin(f[0]) + " - " + fmtMin(f[1])).join(", ")}</small>`
+            : "";
+
         slots.push(`
-            <div class="s-slot ${booked ? (done ? "reserved done" : "reserved") : passed ? "passed" : ""}">
+            <div class="s-slot ${completed ? "reserved done" : full ? "reserved" : partial ? "partial" : passed ? "passed" : ""}"${style}>
                 <div class="s-slot-l">
                     <span class="s-slot-time">${clock(h)} - ${clock(h + 1)}</span>
-                    <em class="s-state">${booked ? (done ? "✓ Completed" : "Reserved") : passed ? "Passed" : "Free"}</em>
+                    <em class="s-state">${state}</em>
+                    ${freeText}
                 </div>
                 ${who || subj ? `<div class="s-slot-r">
                     ${who ? `<small>Instructor: ${esc(who)}</small>` : ""}
@@ -904,12 +983,12 @@ function renderDay() {
     $("slotGrid").innerHTML = slots.join("");
     $("daySummary").textContent = `${room.RoomName} · open ${clock(OPEN_HOUR)} to ${clock(CLOSE_HOUR)}`;
 
-    // join consecutive free hours: "8:00 AM - 11:00 AM, 1:00 PM - 6:00 PM"
+    // join touching free pieces: "8:00 AM - 11:00 AM, 1:30 PM - 6:00 PM"
     const ranges = [];
-    freeHours.forEach(h => {
+    freeSegs.sort((x, y) => x[0] - y[0]).forEach(f => {
         const last = ranges[ranges.length - 1];
-        if (last && last.end === h) last.end = h + 1;
-        else ranges.push({start: h, end: h + 1});
+        if (last && last.end >= f[0]) last.end = Math.max(last.end, f[1]);
+        else ranges.push({start: f[0], end: f[1]});
     });
 
     // who booked the room, with the exact times
@@ -932,7 +1011,7 @@ function renderDay() {
     const box = $("freeRanges");
     if (ranges.length) {
         box.className = "s-free";
-        box.textContent = "Free: " + ranges.map(r => `${clock(r.start)} - ${clock(r.end)}`).join(", ");
+        box.textContent = "Free: " + ranges.map(r => `${fmtMin(r.start)} - ${fmtMin(r.end)}`).join(", ");
     } else {
         box.className = "s-free none";
         box.textContent = selectedDate < localToday()
