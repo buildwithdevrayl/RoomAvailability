@@ -15,7 +15,7 @@ const HEADERS = {
   Instructors: [
     "InstructorID", "FullName", "EmployeeID", "Department",
     "Email", "Contact", "PasswordHash", "Salt", "Status",
-    "CreatedAt", "PhotoURL"
+    "CreatedAt", "PhotoURL", "EmailReminders"
   ],
   Rooms: [
     "RoomID", "RoomName", "Building", "Floor", "Capacity",
@@ -25,7 +25,7 @@ const HEADERS = {
     "ReservationID", "InstructorID", "InstructorName",
     "RoomID", "RoomName", "Date", "StartTime", "EndTime",
     "Students", "Subject", "Purpose", "Notes", "Status",
-    "CancellationReason", "CreatedAt", "CancelledAt", "InstructorView", "AdminView"
+    "CancellationReason", "CreatedAt", "CancelledAt", "InstructorView", "AdminView", "ReminderSent"
   ],
   Notifications: [
     "NotificationID", "Recipient", "Title", "Message",
@@ -265,7 +265,7 @@ function doGet(e) {
       case "getRooms":
         return output({
           success:true,
-          rooms:getActiveRooms_()
+          rooms:session.role === "Admin" ? getRows("Rooms") : getActiveRooms_()
         });
 
       case "getBootstrap": {
@@ -756,6 +756,23 @@ function findUser_(email, role) {
   );
 }
 
+/* LOGIN LOOKUP: Admin = email only.
+   Instructor = email OR Employee ID OR Instructor ID (e.g. INS-0001). */
+function findLoginUser_(identifier, role) {
+  const id = String(identifier || "").trim().toLowerCase();
+  if (!id) return null;
+
+  if (role === "Admin") {
+    return getRows("Admins").find(r => normalizeEmail(r.Email) === id);
+  }
+
+  return getRows("Instructors").find(r =>
+    normalizeEmail(r.Email) === id ||
+    String(r.EmployeeID).trim().toLowerCase() === id ||
+    String(r.InstructorID).trim().toLowerCase() === id
+  );
+}
+
 /* "HH:mm" -> minutes since midnight */
 function toMinutes_(t) {
   const s = String(t || "");
@@ -785,8 +802,8 @@ function registerInstructor_(d) {
   const id = nextID_("Instructors", "InstructorID", "INS");
 
   appendRow("Instructors", [
-    id, name, employeeID, String(d.department || ""),
-    email, String(d.contact || ""),
+    id, name, employeeID, String(d.department || "").trim() || "N/A",
+    email, String(d.contact || "").trim() || "N/A",
     hashPassword_(password, salt), salt,
     "Active", new Date()
   ]);
@@ -795,20 +812,21 @@ function registerInstructor_(d) {
 }
 
 function login_(d) {
-  const email = normalizeEmail(d.email);
+  const identifier = String(d.email || "").trim();
   const password = String(d.password || "");
   const role = d.role === "Admin" ? "Admin" : "Instructor";
 
-  const user = findUser_(email, role);
+  const user = findLoginUser_(identifier, role);
 
   if (!user || user.Status !== "Active") {
     throw new Error("Invalid login or inactive account.");
   }
 
   if (hashPassword_(password, user.Salt) !== user.PasswordHash) {
-    throw new Error("Incorrect email or password.");
+    throw new Error("Incorrect login or password.");
   }
 
+  const email = normalizeEmail(user.Email);   // always the real email
   const token = Utilities.getUuid() + Utilities.getUuid();
   const expires = Date.now() + CONFIG.SESSION_HOURS * 60 * 60 * 1000;
 
@@ -834,6 +852,7 @@ function login_(d) {
       department:user.Department || "",
       contact:user.Contact || "",
       photoURL:user.PhotoURL || "",
+      emailReminders:user.EmailReminders !== "No",
       role:role
     }
   };
@@ -1266,19 +1285,46 @@ function adminSaveRoom_(d) {
   const photoURL = r.photoData ? saveRoomPhoto_(r.photoData, r.roomName, r.photoSmall) : (r.photoURL || "");
 
   if (r.roomId) {
-    const existing = rooms.find(x => x.RoomID === r.roomId);
+    const existing = rooms.find(x => String(x.RoomID) === String(r.roomId));
     if (!existing) throw new Error("Room not found.");
 
+    const newName = String(r.roomName).trim();
+    const newBuilding = String(r.building).trim();
+    const newStatus = r.status === "Inactive" ? "Inactive" : "Active";
+
+    // same name + building as ANOTHER classroom is not allowed
+    if (rooms.some(x => String(x.RoomID) !== String(r.roomId) &&
+        String(x.RoomName).trim().toLowerCase() === newName.toLowerCase() &&
+        String(x.Building).trim().toLowerCase() === newBuilding.toLowerCase())) {
+      throw new Error("Another classroom already has this name in this building.");
+    }
+
+    // a room with upcoming bookings cannot be switched to Inactive
+    if (newStatus === "Inactive" && existing.Status !== "Inactive") {
+      const today = Utilities.formatDate(new Date(), CONFIG.TIMEZONE, "yyyy-MM-dd");
+      const upcoming = getRows("Reservations").some(x =>
+        String(x.RoomID) === String(r.roomId) && x.Status === "Confirmed" && x.Date >= today);
+
+      if (upcoming) throw new Error("Cannot deactivate a room with upcoming reservations.");
+    }
+
     updateRecord("Rooms", "RoomID", r.roomId, {
-      RoomName:r.roomName,
-      Building:r.building,
+      RoomName:newName,
+      Building:newBuilding,
       Floor:r.floor || "",
       Capacity:Number(r.capacity),
       Facilities:r.facilities || "",
       PhotoURL:photoURL,
       Description:r.description || "",
-      Status:r.status || "Active"
+      Status:newStatus
     });
+
+    // Keep the database and the usage report in step with the new name
+    if (String(existing.RoomName) !== newName) {
+      renameRoomEverywhere_(existing, newName, rooms);
+    }
+
+    bumpVer_("res");
   } else {
     if (rooms.some(x => String(x.RoomName).toLowerCase() === String(r.roomName).toLowerCase() &&
       String(x.Building).toLowerCase() === String(r.building).toLowerCase())) {
@@ -1295,6 +1341,52 @@ function adminSaveRoom_(d) {
 
   bumpVer_("rooms");
   return {message:"Classroom saved successfully."};
+}
+
+/* When a classroom is renamed, update the room name saved in the other sheets
+   so reservations, notifications, feedback, the student schedule and the usage
+   report all show the new name (one write per sheet). */
+function setColumnWhere_(sheetName, matchHeader, matches, targetHeader, newValue) {
+  const sheet = getDB().getSheetByName(sheetName);
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const matchCol = headers.indexOf(matchHeader) + 1;
+  const targetCol = headers.indexOf(targetHeader) + 1;
+
+  if (!matchCol || !targetCol) return 0;
+
+  const last = sheet.getLastRow();
+  const keys = sheet.getRange(2, matchCol, last - 1, 1).getValues();
+  const targetRange = sheet.getRange(2, targetCol, last - 1, 1);
+  const targets = targetRange.getValues();
+  let count = 0;
+
+  keys.forEach((row, i) => {
+    if (matches(String(row[0])) && String(targets[i][0]) !== newValue) {
+      targets[i][0] = newValue;
+      count++;
+    }
+  });
+
+  if (count) targetRange.setValues(targets);
+  return count;
+}
+
+function renameRoomEverywhere_(oldRoom, newName, allRooms) {
+  const id = String(oldRoom.RoomID);
+  const oldName = String(oldRoom.RoomName);
+
+  setColumnWhere_("Reservations", "RoomID", v => v === id, "RoomName", newName);
+  setColumnWhere_("Feedback", "RoomID", v => v === id, "RoomName", newName);
+
+  // Notifications only store the name: skip if another classroom shares the old name
+  const shared = allRooms.some(x => String(x.RoomID) !== id && String(x.RoomName) === oldName);
+  if (!shared) {
+    setColumnWhere_("Notifications", "RoomName", v => v === oldName, "RoomName", newName);
+  }
+
+  clearRowsMemo_();
 }
 
 function adminDeleteRoom_(d) {
@@ -1763,7 +1855,7 @@ function getBootstrap_(session) {
 
   if (session.role === "Admin") {
     return {
-      rooms: rooms,
+      rooms: getRows("Rooms"),            // admin sees inactive classrooms too
       instructors: listInstructors_(),
       reservations: getRows("Reservations"),
       notifications: notifications,
@@ -1859,11 +1951,16 @@ function getPublicSchedule_(from, to, roomId) {
     }));
 }
 
+/* ADMIN updates a reservation.
+   When the administrator CANCELS a booking the reason is required, saved in the
+   sheet (CancellationReason / CancelledAt) and sent to the instructor who
+   booked it as a notification that includes the reason. */
 function adminUpdateReservation_(d) {
   getSession_(d.token, "Admin");
 
   const id = d.reservationID;
   const status = d.status;
+  const reason = String(d.reason || "").trim().slice(0, 500);
 
   if (!["Confirmed", "Cancelled"].includes(status)) {
     throw new Error("Invalid reservation status.");
@@ -1873,6 +1970,11 @@ function adminUpdateReservation_(d) {
     .find(r => r.ReservationID === id);
 
   if (!record) throw new Error("Reservation not found.");
+
+  if (status === "Cancelled") {
+    if (!reason) throw new Error("Cancellation reason is required.");
+    if (record.Status === "Cancelled") throw new Error("This reservation is already cancelled.");
+  }
 
   if (status === "Confirmed") {
     const conflict = getRows("Reservations").some(r =>
@@ -1887,15 +1989,224 @@ function adminUpdateReservation_(d) {
     if (conflict) throw new Error("This room and time already conflict with another booking.");
   }
 
-  updateRecord("Reservations", "ReservationID", id, {Status:status});
+  const updates = {Status:status};
+
+  if (status === "Cancelled") {
+    updates.CancellationReason = "Cancelled by administrator: " + reason;
+    updates.CancelledAt = new Date();
+  } else {
+    updates.CancellationReason = "";
+    updates.CancelledAt = "";
+  }
+
+  updateRecord("Reservations", "ReservationID", id, updates);
   bumpVer_("res");
 
-  notify_(record.InstructorID, "Reservation Updated",
-    "Administrator updated reservation " + id + " to " + status + ".",
-    "reservation",
-    {room:record.RoomName, date:record.Date, time:record.StartTime + "-" + record.EndTime});
+  const details = {
+    room:record.RoomName,
+    date:record.Date,
+    time:record.StartTime + "-" + record.EndTime
+  };
 
-  return {message:"Reservation updated."};
+  if (status === "Cancelled") {
+    // The instructor who booked it is told WHO cancelled, WHAT and WHY
+    notify_(
+      record.InstructorID,
+      "Reservation Cancelled by Administrator",
+      "The administrator cancelled your reservation " + id + " for " + record.RoomName +
+      " on " + record.Date + " (" + record.StartTime + "-" + record.EndTime + "). Reason: " + reason,
+      "cancellation",
+      details
+    );
+  } else {
+    notify_(
+      record.InstructorID,
+      "Reservation Updated",
+      "Administrator updated reservation " + id + " to " + status + ".",
+      "reservation",
+      details
+    );
+  }
+
+  return {message: status === "Cancelled"
+    ? "Reservation cancelled. " + (record.InstructorName || "The instructor") + " has been notified with your reason."
+    : "Reservation updated."};
+}
+
+/* ---------------- EMAIL REMINDERS (15 minutes before a class) ----------------
+   sendReminders() is run by a time-driven trigger every minute.
+   Run setupReminderTrigger() ONCE from the Apps Script editor to create it.
+   Each reservation is reminded only once (ReminderSent column). Instructors can
+   switch the reminder off in My Profile (EmailReminders = "No"). */
+
+const REMINDER_MINUTES = 15;
+
+function setupReminderTrigger() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === "sendReminders") ScriptApp.deleteTrigger(t);
+  });
+
+  ScriptApp.newTrigger("sendReminders").timeBased().everyMinutes(1).create();
+  MailApp.getRemainingDailyQuota();   // makes sure the e-mail permission is granted
+
+  return "Reminder trigger created. Reminders are sent " + REMINDER_MINUTES + " minutes before each class.";
+}
+
+function stopReminderTrigger() {
+  let n = 0;
+
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === "sendReminders") { ScriptApp.deleteTrigger(t); n++; }
+  });
+
+  return "Removed " + n + " reminder trigger(s).";
+}
+
+function fmtClock_(hhmm) {
+  const h = Number(String(hhmm).slice(0, 2));
+  const m = String(hhmm).slice(3, 5);
+  return ((h % 12) || 12) + ":" + m + (h >= 12 ? " PM" : " AM");
+}
+
+function reminderEmailHtml_(name, r) {
+  const esc = s => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                                  .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+  const row = (label, value) =>
+    '<tr><td style="padding:6px 0;color:#6B7C73;font-size:13px;width:90px;">' + label + '</td>' +
+    '<td style="padding:6px 0;color:#1D3329;font-size:14px;font-weight:600;">' + esc(value) + '</td></tr>';
+
+  return '' +
+  '<div style="margin:0;padding:0;background:#F5F7F6;">' +
+  '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F5F7F6;padding:28px 12px;">' +
+    '<tr><td align="center">' +
+      '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" ' +
+        'style="max-width:480px;background:#FFFFFF;border-radius:16px;overflow:hidden;' +
+        'border:1px solid #E1E9E3;font-family:Segoe UI,Arial,sans-serif;">' +
+        '<tr><td style="background:#123D2C;padding:24px;text-align:center;">' +
+          '<div style="color:#FFFFFF;font-size:20px;font-weight:700;">Classroom Reservation</div>' +
+          '<div style="color:#B6CEBF;font-size:13px;margin-top:2px;">Class reminder</div>' +
+        '</td></tr>' +
+        '<tr><td style="padding:26px 24px 6px;color:#1D3329;font-size:15px;line-height:1.6;">' +
+          '<p style="margin:0 0 8px;font-size:17px;font-weight:700;color:#123D2C;">Hello, ' + esc(name) + '!</p>' +
+          '<p style="margin:0;">Your reserved classroom starts in about <strong>' + REMINDER_MINUTES + ' minutes</strong>.</p>' +
+        '</td></tr>' +
+        '<tr><td style="padding:12px 24px 24px;">' +
+          '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#E6F6EC;border:1px solid #A9DFC0;border-radius:12px;padding:10px 16px;">' +
+            row("Classroom", r.RoomName) +
+            row("Date", r.prettyDate) +
+            row("Time", fmtClock_(r.StartTime) + " - " + fmtClock_(r.EndTime)) +
+            (r.Subject ? row("Subject", r.Subject) : "") +
+          '</table>' +
+        '</td></tr>' +
+        '<tr><td style="padding:0 24px 24px;color:#6B7C73;font-size:12px;line-height:1.6;">' +
+          'You can turn these reminders off anytime in My Profile.' +
+        '</td></tr>' +
+      '</table>' +
+    '</td></tr>' +
+  '</table></div>';
+}
+
+function sendReminders() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return;
+
+  try {
+    const now = new Date();
+    const today = Utilities.formatDate(now, CONFIG.TIMEZONE, "yyyy-MM-dd");
+    const nowMin = toMinutes_(Utilities.formatDate(now, CONFIG.TIMEZONE, "HH:mm"));
+
+    // reservations starting within the next 15 minutes that were not reminded yet
+    const due = getRows("Reservations").filter(r => {
+      if (r.Status !== "Confirmed" || r.Date !== today || r.ReminderSent) return false;
+      const left = toMinutes_(r.StartTime) - nowMin;
+      return left > 0 && left <= REMINDER_MINUTES;
+    });
+
+    if (!due.length) return;   // nothing to do: the spreadsheet is not even opened
+
+    const instructors = {};
+    getRows("Instructors").forEach(i => instructors[i.InstructorID] = i);
+
+    let quota = MailApp.getRemainingDailyQuota();
+    const done = {};
+    const stamp = Utilities.formatDate(now, CONFIG.TIMEZONE, "yyyy-MM-dd HH:mm");
+
+    due.forEach(r => {
+      const who = instructors[r.InstructorID];
+
+      // account gone, inactive, no e-mail or reminders switched off: never remind
+      if (!who || who.Status !== "Active" || !who.Email || who.EmailReminders === "No") {
+        done[String(r.ReservationID)] = "skipped";
+        return;
+      }
+
+      if (quota <= 0) return;   // out of daily e-mails: try again later
+
+      const parts = String(r.Date).split("-");
+      const pretty = Utilities.formatDate(
+        new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])),
+        CONFIG.TIMEZONE, "EEEE, MMM d, yyyy");
+
+      const info = Object.assign({}, r, {prettyDate: pretty});
+      const when = fmtClock_(r.StartTime);
+
+      try {
+        MailApp.sendEmail({
+          to: who.Email,
+          name: "Admin",
+          subject: "Reminder: " + r.RoomName + " at " + when + " (in " + REMINDER_MINUTES + " minutes)",
+          body: "Hello " + who.FullName + ",\n\n" +
+                "Your reserved classroom starts in about " + REMINDER_MINUTES + " minutes.\n\n" +
+                "Classroom: " + r.RoomName + "\n" +
+                "Date: " + pretty + "\n" +
+                "Time: " + fmtClock_(r.StartTime) + " - " + fmtClock_(r.EndTime) + "\n" +
+                (r.Subject ? "Subject: " + r.Subject + "\n" : "") +
+                "\nAdmin - Classroom Reservation",
+          htmlBody: reminderEmailHtml_(who.FullName, info)
+        });
+
+        quota--;
+        done[String(r.ReservationID)] = stamp;
+
+        notify_(
+          r.InstructorID,
+          "Class reminder",
+          r.RoomName + " starts at " + when + " (in about " + REMINDER_MINUTES + " minutes).",
+          "reminder",
+          {room: r.RoomName, date: r.Date, time: r.StartTime + "-" + r.EndTime}
+        );
+      } catch (err) {
+        // leave it unmarked so the next run tries again (e.g. temporary mail error)
+      }
+    });
+
+    const ids = Object.keys(done);
+    if (!ids.length) return;
+
+    // mark everything in ONE write so nobody is reminded twice
+    const sheet = getDB().getSheetByName("Reservations");
+    const headers = ensureColumns_(sheet, ["ReminderSent"]);
+    const idCol = headers.indexOf("ReservationID") + 1;
+    const markCol = headers.indexOf("ReminderSent") + 1;
+    const last = sheet.getLastRow();
+
+    if (last >= 2) {
+      const idValues = sheet.getRange(2, idCol, last - 1, 1).getValues();
+      const markRange = sheet.getRange(2, markCol, last - 1, 1);
+      const marks = markRange.getValues();
+
+      idValues.forEach((row, i) => {
+        if (done[String(row[0])]) marks[i][0] = done[String(row[0])];
+      });
+
+      markRange.setValues(marks);
+    }
+
+    clearRowsMemo_();
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /* ---------------- INSTRUCTOR PROFILE ---------------- */
@@ -1921,6 +2232,11 @@ function updateProfile_(d) {
     Email:normalizeEmail(p.email),
     Contact:p.contact || ""
   };
+
+  if (p.emailReminders !== undefined) {
+    ensureColumns_(getDB().getSheetByName("Instructors"), ["EmailReminders"]);
+    updates.EmailReminders = (p.emailReminders === false || p.emailReminders === "false") ? "No" : "Yes";
+  }
 
   if (p.photoData) {
     ensureColumns_(getDB().getSheetByName("Instructors"), ["PhotoURL"]);
@@ -1948,6 +2264,7 @@ function updateProfile_(d) {
       department:u.Department || "",
       contact:u.Contact || "",
       photoURL:u.PhotoURL || "",
+      emailReminders:u.EmailReminders !== "No",
       role:"Instructor"
     }
   };
